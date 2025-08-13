@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <title>Live STT (vi-VN) – Flask + Vercel</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, Arial; margin: 24px; }
+    .row { display:flex; gap:12px; align-items:center; margin-bottom:12px; }
+    button { padding:10px 14px; border-radius:10px; border:1px solid #ddd; cursor:pointer; }
+    #log { white-space: pre-wrap; background:#fafafa; border:1px solid #eee; padding:12px; border-radius:10px; min-height:120px;}
+    .chip { display:inline-block; background:#f0f0f0; padding:2px 8px; border-radius:999px; margin-right:6px; font-size:12px;}
+  </style>
+</head>
+<body>
+  <h1>Nhận dạng giọng nói tiếng Việt (live chunks ➜ API /stt)</h1>
+
+  <div class="row">
+    <button id="btnStart">Bắt đầu ghi</button>
+    <button id="btnStop" disabled>Dừng</button>
+    <span class="chip" id="status">IDLE</span>
+    <span class="chip">Chunk: <span id="chunkMs">1500</span> ms</span>
+  </div>
+
+  <div class="row">
+    <label>API URL:</label>
+    <input id="apiUrl" size="50" value="/stt" />
+  </div>
+
+  <h3>Kết quả</h3>
+  <div id="log"></div>
+
+  <script>
+    // ---- WAV encoder: 16-bit PCM mono ----
+    function encodeWAV(samples, sampleRate) {
+      // samples: Float32Array [-1,1], mono
+      function writeString(v, a, offset) { for (let i=0;i<v.length;i++) a[offset+i]=v.charCodeAt(i); }
+      function floatTo16BitPCM(output, offset, input) {
+        for (let i = 0; i < input.length; i++, offset += 2) {
+          let s = Math.max(-1, Math.min(1, input[i]));
+          s = s < 0 ? s * 0x8000 : s * 0x7FFF;
+          output.setInt16(offset, s, true);
+        }
+      }
+      const numChannels = 1;
+      const bytesPerSample = 2;
+      const blockAlign = numChannels * bytesPerSample;
+      const byteRate = sampleRate * blockAlign;
+      const dataSize = samples.length * bytesPerSample;
+
+      const buffer = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buffer);
+      const u8 = new Uint8Array(buffer);
+
+      writeString('RIFF', u8, 0);
+      view.setUint32(4, 36 + dataSize, true);
+      writeString('WAVE', u8, 8);
+      writeString('fmt ', u8, 12);
+      view.setUint32(16, 16, true);      // PCM
+      view.setUint16(20, 1, true);       // PCM
+      view.setUint16(22, numChannels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, byteRate, true);
+      view.setUint16(32, blockAlign, true);
+      view.setUint16(34, 16, true);      // bits per sample
+      writeString('data', u8, 36);
+      view.setUint32(40, dataSize, true);
+      floatTo16BitPCM(view, 44, samples);
+      return new Blob([view], { type: 'audio/wav' });
+    }
+
+    const btnStart = document.getElementById('btnStart');
+    const btnStop  = document.getElementById('btnStop');
+    const statusEl = document.getElementById('status');
+    const logEl    = document.getElementById('log');
+    const apiUrlEl = document.getElementById('apiUrl');
+    const chunkMsEl= document.getElementById('chunkMs');
+
+    let stream, audioCtx, source, processor;
+    let bufferQueue = [];
+    let sampleRate = 16000;  // hạ xuống 16 kHz cho ổn định
+    let sending = false;
+    const CHUNK_MS = 1500;
+
+    function append(text) {
+      logEl.textContent += text + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function start() {
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      statusEl.textContent = "LISTENING";
+
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: sampleRate, noiseSuppression: true, echoCancellation: true }});
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+      source = audioCtx.createMediaStreamSource(stream);
+      // ScriptProcessor (được support rộng rãi)
+      const bufferSize = 4096;
+      processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+
+      processor.onaudioprocess = e => {
+        const input = e.inputBuffer.getChannelData(0);
+        // clone data (Float32)
+        bufferQueue.push(new Float32Array(input));
+      };
+
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      // vòng gửi chunk đều đặn
+      sending = true;
+      loopSend();
+    }
+
+    async function loopSend() {
+      const chunkSamples = Math.floor((sampleRate * CHUNK_MS) / 1000);
+      while (sending) {
+        // gom đủ mẫu ~ 1.5s
+        let collected = new Float32Array(0);
+        let total = 0;
+        const target = chunkSamples;
+
+        while (total < target && sending) {
+          const piece = bufferQueue.shift();
+          if (piece) {
+            const merged = new Float32Array(collected.length + piece.length);
+            merged.set(collected, 0);
+            merged.set(piece, collected.length);
+            collected = merged;
+            total += piece.length;
+          } else {
+            await new Promise(r => setTimeout(r, 20));
+          }
+        }
+
+        if (!sending) break;
+        // đóng gói WAV và gửi
+        const blob = encodeWAV(collected, sampleRate);
+        await sendChunk(blob);
+      }
+    }
+
+    async function sendChunk(blob) {
+      try {
+        const form = new FormData();
+        form.append("audio", blob, "chunk.wav");
+
+        const res = await fetch(apiUrlEl.value, { method: "POST", body: form });
+        const json = await res.json();
+
+        if (json.ok) {
+          if (json.text && json.text.trim().length) {
+            append("→ " + json.text.trim());
+          }
+        } else {
+          append("[ERR] " + (json.error || "unknown"));
+        }
+      } catch (e) {
+        append("[ERR] " + e.message);
+      }
+    }
+
+    async function stop() {
+      sending = false;
+      statusEl.textContent = "IDLE";
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+
+      try { processor.disconnect(); } catch {}
+      try { source.disconnect(); } catch {}
+      try { stream.getTracks().forEach(t => t.stop()); } catch {}
+      try { audioCtx.close(); } catch {}
+      bufferQueue = [];
+    }
+
+    btnStart.onclick = start;
+    btnStop.onclick  = stop;
+    chunkMsEl.textContent = CHUNK_MS.toString();
+  </script>
+</body>
+</html>
